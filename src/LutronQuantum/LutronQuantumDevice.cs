@@ -20,6 +20,7 @@ namespace LutronQuantum
 		private readonly DeviceConfig _deviceConfig;
 
 		private readonly IBasicCommunication _comms;
+		private readonly ISocketStatus _socket;
 		private readonly GenericCommunicationMonitor _commsMonitor;
 		private readonly GenericQueue _commsRxQueue;
 
@@ -30,6 +31,20 @@ namespace LutronQuantum
 		private const string CommsGet = "?";
 
 		private CTimer _subscribeAfterLogin;
+
+		// Login backoff: the NWK re-prompts "login:" after a rejected login and locks Telnet
+		// logins for 15 minutes after repeated failures. Answering every prompt makes the plugin
+		// retry hundreds of times per second and keeps the processor locked indefinitely, so the
+		// login is sent once per connection and a rejection disconnects and waits.
+		private const long DefaultLoginFailureBackoffMs = 120000;
+		private const long DefaultLoginLockoutBackoffMs = 960000;
+		private readonly long _loginFailureBackoffMs;
+		private readonly long _loginLockoutBackoffMs;
+		private readonly object _loginLock = new object();
+		private bool _loginSentThisConnection;
+		private bool _inLoginBackoff;
+		private bool _loginBackoffIsLockout;
+		private CTimer _loginBackoffTimer;
 
 		public StatusMonitorBase CommunicationMonitor { get { return _commsMonitor; } }
 		public BoolFeedback OnlineFeedback { get; private set; }
@@ -79,6 +94,9 @@ namespace LutronQuantum
 			var warningTimeoutMs = propsConfig.WarningTimeoutMs ?? 180000;
 			var errorTimeoutMs = propsConfig.ErrorTimeoutMs ?? 300000;
 
+			_loginFailureBackoffMs = propsConfig.LoginFailureBackoffMs ?? DefaultLoginFailureBackoffMs;
+			_loginLockoutBackoffMs = propsConfig.LoginLockoutBackoffMs ?? DefaultLoginLockoutBackoffMs;
+
 			_commsMonitor = new GenericCommunicationMonitor(this, _comms, pollTime, warningTimeoutMs, errorTimeoutMs, Poll);
 			_commsMonitor.StatusChange += OnCommunicationMonitorStatusChange;
 			_commsRxQueue = new GenericQueue(deviceConfig.Key + "-queue");
@@ -92,11 +110,11 @@ namespace LutronQuantum
 			var commsGather = new CommunicationGather(_comms, CommsDelimiter);
 			commsGather.LineReceived += OnLineRecieved;
 
-			var socket = _comms as ISocketStatus;
-			if (socket != null)
+			_socket = _comms as ISocketStatus;
+			if (_socket != null)
 			{
-				socket.ConnectionChange += OnSocketConnectionChange;
-				SocketStatusFeedback = new IntFeedback("SocketStatusFeedback", () => (int)socket.ClientStatus);
+				_socket.ConnectionChange += OnSocketConnectionChange;
+				SocketStatusFeedback = new IntFeedback("SocketStatusFeedback", () => (int)_socket.ClientStatus);
 			}
 
 			//Debug.Console(TraceLevel, this, "Constructing new {0} instance complete", _deviceConfig.Name);
@@ -128,6 +146,16 @@ namespace LutronQuantum
 		{
 			Debug.LogDebug(this,  "Socket Status: ({0}) {1}",
 						args.Client.ClientStatus, args.Client.ClientStatus.ToString());
+
+			// each new connection gets exactly one login attempt; clear the flag when the
+			// connection closes so it is already reset before the next login prompt arrives
+			if (!args.Client.IsConnected)
+			{
+				lock (_loginLock)
+				{
+					_loginSentThisConnection = false;
+				}
+			}
 
 			//var telnetNegotation = new byte[] { 0xFF, 0xFE, 0x01, 0xFF, 0xFE, 0x21, 0xFF, 0xFC, 0x01, 0xFF, 0xFC, 0x03 };
 			//if (args.Client.IsConnected)
@@ -246,11 +274,23 @@ namespace LutronQuantum
 
 			try
 			{
-				if (args.Text.ToLower().Contains("login:"))
+				var text = args.Text.ToLower();
+
+				// Rejections are checked before the "login:" prompt, because the NWK sends the
+				// rejection and the next prompt together ("failed login\r\nLogin Locked for 15 Mins\r\nlogin:").
+				if (text.Contains("login locked"))
 				{
-					SendText(Username);
+					HandleLoginRejected(true, "Login Locked");
 				}
-				else if (args.Text.ToLower().Contains("password:"))
+				else if (text.Contains("failed login") || text.Contains("bad login") || text.Contains("connection in use"))
+				{
+					HandleLoginRejected(false, text.Contains("connection in use") ? "connection in use" : "failed login");
+				}
+				else if (text.Contains("login:"))
+				{
+					HandleLoginPrompt();
+				}
+				else if (text.Contains("password:"))
 				{
 					SendText(Password);
 					_subscribeAfterLogin = new CTimer(x => SubscribeToFeedback(), null, 5000);
@@ -275,6 +315,123 @@ namespace LutronQuantum
 				Debug.LogVerbose( this,  "OnTextReceived Exception Stack Trace: {0}", ex.StackTrace);
 				if (ex.InnerException != null) Debug.LogDebug(this,  "OnTextReceived Inner Exception: '{0}'", ex.InnerException);
 			}
+		}
+
+		// Sends the username once per connection. A repeated prompt on the same connection means
+		// the previous login was rejected, so it is treated as a failure instead of answered again.
+		private void HandleLoginPrompt()
+		{
+			// RS232 has no connection to drop or retry, so keep the original behavior there
+			if (_socket == null)
+			{
+				SendText(Username);
+				return;
+			}
+
+			bool repeatPrompt;
+			lock (_loginLock)
+			{
+				if (_inLoginBackoff)
+				{
+					Debug.LogDebug(this, "Ignoring login prompt during login backoff");
+					return;
+				}
+
+				repeatPrompt = _loginSentThisConnection;
+				_loginSentThisConnection = true;
+			}
+
+			if (repeatPrompt)
+			{
+				HandleLoginRejected(false, "login prompt repeated");
+				return;
+			}
+
+			SendText(Username);
+		}
+
+		// Disconnects and waits before reconnecting, so a rejected login cannot be retried
+		// in a loop that keeps the processor's login lock active.
+		private void HandleLoginRejected(bool locked, string reason)
+		{
+			if (_socket == null)
+			{
+				Debug.LogWarning(this, "Login rejected by processor ({0}); check the integration login", reason);
+				return;
+			}
+
+			long backoffMs;
+			bool alreadyDisconnecting;
+			lock (_loginLock)
+			{
+				// A backoff is already running. The only change allowed is upgrading a short
+				// failure backoff to the lockout backoff, because "failed login" and "Login Locked"
+				// can arrive in separate reads.
+				if (_inLoginBackoff && (!locked || _loginBackoffIsLockout))
+					return;
+
+				alreadyDisconnecting = _inLoginBackoff;
+				_inLoginBackoff = true;
+				_loginBackoffIsLockout = locked;
+				backoffMs = locked ? _loginLockoutBackoffMs : _loginFailureBackoffMs;
+
+				StopLoginBackoffTimer();
+				_loginBackoffTimer = new CTimer(o => EndLoginBackoff(), null, backoffMs);
+			}
+
+			Debug.LogWarning(this,
+				"Login rejected by processor ({0}); check the integration login. Disconnecting and retrying in {1} s",
+				reason, backoffMs / 1000);
+
+			if (alreadyDisconnecting)
+				return;
+
+			if (_subscribeAfterLogin != null)
+				_subscribeAfterLogin.Stop();
+
+			// Disconnect() also stops the client's own auto-reconnect until Connect() is called again.
+			// Run it off the receive thread that delivered this text.
+			CrestronInvoke.BeginInvoke(o => _comms.Disconnect());
+		}
+
+		private void StopLoginBackoffTimer()
+		{
+			if (_loginBackoffTimer == null)
+				return;
+
+			_loginBackoffTimer.Stop();
+			_loginBackoffTimer.Dispose();
+			_loginBackoffTimer = null;
+		}
+
+		private void EndLoginBackoff()
+		{
+			lock (_loginLock)
+			{
+				_inLoginBackoff = false;
+				_loginBackoffIsLockout = false;
+				_loginSentThisConnection = false;
+			}
+
+			Debug.LogInformation(this, "Login backoff ended; reconnecting");
+			_comms.Connect();
+		}
+
+		/// <summary>
+		/// Ends a login backoff early and reconnects, for use after the login has been corrected.
+		/// A processor that reported "Login Locked" stays locked until its 15 minutes expire.
+		/// </summary>
+		/// <example>
+		/// devjson:1 {"deviceKey":"{deviceKey}", "methodName":"ClearLoginBackoff", "params":[]}
+		/// </example>
+		public void ClearLoginBackoff()
+		{
+			lock (_loginLock)
+			{
+				StopLoginBackoffTimer();
+			}
+
+			EndLoginBackoff();
 		}
 
 		// commonly used with ASCII based API's with a defined delimiter				

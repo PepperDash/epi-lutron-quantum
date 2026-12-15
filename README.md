@@ -108,6 +108,34 @@
 }
 ```
 
+## Login Failure Backoff
+
+When the processor rejects the login, the QSE-CI-NWK-E replies `failed login` and prompts `login:` again. After repeated failures it replies `Login Locked for 15 Mins` and refuses every login, even a correct one, for 15 minutes. Answering each prompt would retry hundreds of times per second and keep the processor locked indefinitely.
+
+The plugin therefore sends the login once per connection and, when it is rejected, disconnects and waits before reconnecting:
+
+| Reply from the processor | Wait before reconnecting | Config property (ms) |
+|---|---|---|
+| `failed login`, `bad login`, `connection in use`, or a repeated `login:` prompt | 2 minutes | `loginFailureBackoffMs` (default `120000`) |
+| `Login Locked` | 16 minutes | `loginLockoutBackoffMs` (default `960000`) |
+
+Each rejection is logged as a warning. Normal reconnects after a dropped connection still use the client's `autoReconnectIntervalMs`. RS232 connections are not affected.
+
+```json
+"properties": {
+	"loginFailureBackoffMs": 120000,
+	"loginLockoutBackoffMs": 960000
+}
+```
+
+After correcting the login, reconnect without waiting for the backoff to end:
+
+```
+devjson:1 {"deviceKey":"{deviceKey}", "methodName":"ClearLoginBackoff", "params":[]}
+```
+
+A processor that already reported `Login Locked` stays locked until its 15 minutes expire.
+
 ## Join Map
 
 ### Lutron Quantum Lighing BridgeJoinMap

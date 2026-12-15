@@ -44,6 +44,21 @@ namespace LutronQuantum
 		public long? ErrorTimeoutMs { get; set; }
 
 		/// <summary>
+		/// Time to wait before reconnecting after the processor rejects the login
+		/// ("failed login" or "connection in use"). Default 120000 (2 minutes), which keeps
+		/// retries well under the NWK's limit of failed logins before it locks.
+		/// </summary>
+		[JsonProperty("loginFailureBackoffMs")]
+		public long? LoginFailureBackoffMs { get; set; }
+
+		/// <summary>
+		/// Time to wait before reconnecting after the processor replies "Login Locked".
+		/// Default 960000 (16 minutes), so the NWK's 15-minute lock can expire.
+		/// </summary>
+		[JsonProperty("loginLockoutBackoffMs")]
+		public long? LoginLockoutBackoffMs { get; set; }
+
+		/// <summary>
 		/// Integration ID
 		/// </summary>
 		[JsonProperty("integrationId")]
