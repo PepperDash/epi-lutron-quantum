@@ -42,6 +42,9 @@ namespace LutronQuantum
 		private readonly long _loginLockoutBackoffMs;
 		private readonly object _loginLock = new object();
 		private bool _loginSentThisConnection;
+		// set once the processor confirms the login; until then only login text is sent, because
+		// the NWK reads any line sent at the login prompt (such as a poll) as a login attempt
+		private bool _loggedIn;
 		private bool _inLoginBackoff;
 		private bool _loginBackoffIsLockout;
 		private CTimer _loginBackoffTimer;
@@ -154,6 +157,7 @@ namespace LutronQuantum
 				lock (_loginLock)
 				{
 					_loginSentThisConnection = false;
+					_loggedIn = false;
 				}
 			}
 
@@ -286,18 +290,22 @@ namespace LutronQuantum
 				{
 					HandleLoginRejected(false, text.Contains("connection in use") ? "connection in use" : "failed login");
 				}
+				else if (text.Contains("connection established") || text.Contains("qnet>"))
+				{
+					HandleLoginSucceeded();
+				}
 				else if (text.Contains("login:"))
 				{
 					HandleLoginPrompt();
 				}
 				else if (text.Contains("password:"))
 				{
-					SendText(Password);
+					SendLoginText(Password);
 					_subscribeAfterLogin = new CTimer(x => SubscribeToFeedback(), null, 5000);
 				}
 				else if (args.Text.ToLower().Contains("enable passphrase"))
 				{
-					SendText("no");
+					SendLoginText("no");
 				}
 				else if (args.Text.ToLower().Contains("access granted"))
 				{
@@ -324,11 +332,12 @@ namespace LutronQuantum
 			// RS232 has no connection to drop or retry, so keep the original behavior there
 			if (_socket == null)
 			{
-				SendText(Username);
+				SendLoginText(Username);
 				return;
 			}
 
 			bool repeatPrompt;
+			bool sessionReset = false;
 			lock (_loginLock)
 			{
 				if (_inLoginBackoff)
@@ -337,9 +346,22 @@ namespace LutronQuantum
 					return;
 				}
 
+				// a prompt on a session that was logged in means the processor reset the session
+				// (for example another "nwk" login replaced it): log in again instead of treating
+				// it as a rejection
+				if (_loggedIn)
+				{
+					_loggedIn = false;
+					_loginSentThisConnection = false;
+					sessionReset = true;
+				}
+
 				repeatPrompt = _loginSentThisConnection;
 				_loginSentThisConnection = true;
 			}
+
+			if (sessionReset)
+				Debug.LogInformation(this, "Processor asked for a login on an open session; logging in again");
 
 			if (repeatPrompt)
 			{
@@ -347,7 +369,25 @@ namespace LutronQuantum
 				return;
 			}
 
-			SendText(Username);
+			SendLoginText(Username);
+		}
+
+		// Called when the processor confirms the login ("connection established", or a QNET> prompt).
+		// Subscribing marks the session logged in, sends the monitoring subscriptions and polls, so
+		// scene feedback is current straight away instead of after the next poll interval.
+		private void HandleLoginSucceeded()
+		{
+			lock (_loginLock)
+			{
+				if (_loggedIn)
+					return;
+			}
+
+			if (_subscribeAfterLogin != null)
+				_subscribeAfterLogin.Stop();
+
+			Debug.LogInformation(this, "Logged in to processor; subscribing to feedback");
+			SubscribeToFeedback();
 		}
 
 		// Disconnects and waits before reconnecting, so a rejected login cannot be retried
@@ -372,6 +412,7 @@ namespace LutronQuantum
 
 				alreadyDisconnecting = _inLoginBackoff;
 				_inLoginBackoff = true;
+				_loggedIn = false;
 				_loginBackoffIsLockout = locked;
 				backoffMs = locked ? _loginLockoutBackoffMs : _loginFailureBackoffMs;
 
@@ -411,6 +452,7 @@ namespace LutronQuantum
 				_inLoginBackoff = false;
 				_loginBackoffIsLockout = false;
 				_loginSentThisConnection = false;
+				_loggedIn = false;
 			}
 
 			Debug.LogInformation(this, "Login backoff ended; reconnecting");
@@ -602,6 +644,28 @@ namespace LutronQuantum
 		{
 			if (string.IsNullOrEmpty(text)) return;
 
+			// On a Telnet connection nothing but the login may be sent before the processor confirms
+			// it: the NWK reads any line at the login prompt (a poll, a scene command) as a login attempt.
+			if (_socket != null && !_loggedIn)
+			{
+				Debug.LogDebug(this, "Not logged in yet; not sending '{0}'", text);
+				return;
+			}
+
+			SendRaw(text);
+		}
+
+		// Sends login text (username, password, passphrase answer), which must go out before the
+		// session is logged in.
+		private void SendLoginText(string text)
+		{
+			if (string.IsNullOrEmpty(text)) return;
+
+			SendRaw(text);
+		}
+
+		private void SendRaw(string text)
+		{
 			Debug.LogVerbose( this, "SendText: '{0}'", text);
 
 			var cmd = string.IsNullOrEmpty(CommsDelimiter)
@@ -612,10 +676,20 @@ namespace LutronQuantum
 		}
 
 		/// <summary>
-		/// Subscribes to feedback
+		/// Subscribes to feedback and polls the current scene
 		/// </summary>
+		/// <remarks>
+		/// Called once the processor accepts commands: on "connection established" (or QNET> prompt),
+		/// on "access granted", on the timer armed after the password is sent, and at startup for RS232.
+		/// Marks the session logged in, so commands are sent from here on.
+		/// </remarks>
 		public void SubscribeToFeedback()
 		{
+			lock (_loginLock)
+			{
+				_loggedIn = true;
+			}
+
 			Debug.LogDebug(this, "Sending monitoring subscriptions");
 
 			SendText("#MONITORING,6,1");
@@ -626,6 +700,10 @@ namespace LutronQuantum
 			{
 				device.DeviceInitialize();
 			}
+
+			// the communication monitor's first poll went out (and was held back) before the login
+			// finished, so take a reading now that the processor is listening
+			Poll();
 		}
 
 		/// <summary>

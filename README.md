@@ -112,7 +112,9 @@
 
 When the processor rejects the login, the QSE-CI-NWK-E replies `failed login` and prompts `login:` again. After repeated failures it replies `Login Locked for 15 Mins` and refuses every login, even a correct one, for 15 minutes. Answering each prompt would retry hundreds of times per second and keep the processor locked indefinitely.
 
-The plugin therefore sends the login once per connection and, when it is rejected, disconnects and waits before reconnecting:
+The NWK also reads any line sent at the login prompt (a poll or a scene command) as a login attempt. Over Telnet the plugin therefore sends nothing but the login until the processor replies `connection established`; it then subscribes to monitoring (`#MONITORING`) and polls the current scene straight away, so scene feedback is instant. A `login:` prompt on a session that was already logged in is answered with one new login.
+
+The plugin sends the login once per connection and, when it is rejected, disconnects and waits before reconnecting:
 
 | Reply from the processor | Wait before reconnecting | Config property (ms) |
 |---|---|---|
